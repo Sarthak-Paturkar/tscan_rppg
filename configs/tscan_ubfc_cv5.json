@@ -1,0 +1,59 @@
+{
+  "_about": "TS-CAN on UBFC-rPPG, main protocol: subject-wise 5-fold cross-validation. Values in 'model', 'train' and 'eval' follow rPPG-Toolbox (TS_CAN.py, TscanTrainer.py, UBFC-rPPG_UBFC-rPPG_PURE_TSCAN_BASIC.yaml) and are used from step A3 on.",
+
+  "data": {
+    "_data_roots": "Tried in order; the first folder that exists is used. Override with --data-root or the RPPG_DATA_ROOT environment variable.",
+    "data_roots": [
+      "~/sakec_tscan_jack/data/UBFC_TS_CAN_Ready",
+      "D:/datasets/UBFC_TS_CAN_Ready"
+    ],
+    "img_size": 36,
+    "window_kind": "nonoverlap",
+    "chunk_length": 180,
+    "protocol": "cv5",
+    "rounds": [0, 1, 2, 3, 4],
+    "preload": true
+  },
+
+  "model": {
+    "name": "tscan",
+    "frame_depth": 10,
+    "nb_filters1": 32,
+    "nb_filters2": 64,
+    "kernel_size": 3,
+    "dropout_rate1": 0.25,
+    "dropout_rate2": 0.5,
+    "pool_size": 2,
+    "nb_dense": 128
+  },
+
+  "train": {
+    "batch_size": 4,
+    "epochs": 30,
+    "lr": 0.009,
+    "weight_decay": 0.0,
+    "optimizer": "adamw",
+    "scheduler": "onecycle",
+    "loss": "masked_mse",
+    "model_selection": "min_val_loss",
+    "seed": 2026,
+    "deterministic": true,
+    "num_workers": 0
+  },
+
+  "eval": {
+    "hr_method": "fft",
+    "detrend_lambda": 100,
+    "band_hz": [0.6, 3.3],
+    "butter_order": 1,
+    "levels": ["subject", "window"]
+  },
+
+  "output": {
+    "_results_roots": "Run folders go under the first of these whose parent folder exists. Override with --out.",
+    "results_roots": [
+      "~/sakec_tscan_jack/results",
+      "results"
+    ]
+  }
+}

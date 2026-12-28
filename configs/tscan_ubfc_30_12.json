@@ -1,0 +1,8 @@
+{
+  "_about": "Extra protocol: literature-style split. Subjects 1-37 (first 30 in numeric order) train, the last 6 of them validation, subjects 38-49 test. Everything else is inherited from the base file.",
+  "base": "tscan_ubfc_cv5.json",
+  "data": {
+    "protocol": "30_12",
+    "rounds": [0]
+  }
+}

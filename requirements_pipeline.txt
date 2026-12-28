@@ -1,0 +1,4 @@
+# For scripts/predict_video.py. torch, numpy and scipy are already in requirements.txt.
+# Not OpenCV 5: it no longer has the face detector (CascadeClassifier) that prepared the training data.
+opencv-python==4.10.0.84
+matplotlib>=3.7

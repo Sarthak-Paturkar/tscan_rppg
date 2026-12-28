@@ -1,0 +1,53 @@
+# Private: face videos and pictures of people. Never commit these.
+input_videos/
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.webm
+
+# Dataset (UBFC-rPPG): has its own licence and is too large for git
+ground_truth.txt
+*.npy
+*.npz
+*.h5
+*.hdf5
+
+# Run outputs: predictions, live logs, plots. reference_results/ is kept
+results/
+runs/
+*.log
+
+# Trained models: shared separately. The small *_split.json files are kept
+*.pth
+*.pt
+*.ckpt
+*.onnx
+
+# Downloads that were already copied into the project, and old copies
+incoming/
+originals_backup/
+*.zip
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+.cache/
+
+# Passwords and keys
+.env
+.env.*
+*.pem
+*.key
+
+# Editors and operating system
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
