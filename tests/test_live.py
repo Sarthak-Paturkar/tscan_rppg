@@ -9,21 +9,32 @@ Tests that need a recorded face are skipped if the video is missing.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import csv
+import functools
+import io
+import itertools
 import sys
+import tempfile
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
+import torch  # noqa: E402
 
+import live_webcam as gui  # noqa: E402
 from rppg.inference import live  # noqa: E402
 from rppg.inference import preprocess as pre  # noqa: E402
-from rppg.inference.live import Crop, FaceFollower, Frame, LiveEngine, LiveError  # noqa: E402
-from rppg.inference.postprocess import WindowHR  # noqa: E402
+from rppg.inference.live import Crop, FaceFollower, FoldRecorder, Frame, LiveEngine, LiveError  # noqa: E402
+from rppg.inference.frame_modes import Shift5Predictor  # noqa: E402
+from rppg.inference.postprocess import WindowHR, overall_hr, window_hrs  # noqa: E402
 from rppg.inference.predictor import HeartRatePredictor, Result, find_folds  # noqa: E402
 
 VIDEO = ROOT / "input_videos" / "Sarthak_normal.mp4"
@@ -462,6 +473,84 @@ def test_missed_updates_are_skipped():
     assert live.next_update(100.0, 106.2, 6.2) == 108.0
 
 
+# ------------------------------------------------------------------ every fold alone
+def pulse_crops(times: np.ndarray, noise: float = 4.0) -> list[Crop]:
+    """Small smooth pictures with a 75 bpm colour change. Made by the computer, no video needed."""
+    rng = np.random.default_rng(0)
+    still = cv2.GaussianBlur(rng.integers(60, 220, (36, 36, 3), dtype=np.uint8), (9, 9), 3).astype(np.float32)
+    beat = np.sin(2 * np.pi * 75 / 60 * times)[:, None, None, None] * np.array([0.005, 0.012, 0.006])
+    rgb = still * (1 + beat) + rng.normal(0, noise, (len(times), 36, 36, 3))
+    return make_crops(np.clip(np.rint(rgb), 0, 255).astype(np.uint8), times)
+
+
+def check_folds(times: np.ndarray, parts: int):
+    """Main result with and without the fold values, and every fold against its own, separately run model."""
+    plain, crops = predictor(), pulse_crops(times)
+    video = live.build_face_video(crops)
+    expected = plain.predict_faces(video)
+    calls = {"n": 0}
+    count = lambda *_: calls.__setitem__("n", calls["n"] + 1)  # noqa: E731
+    hooks = [f.model.register_forward_pre_hook(count) for f in plain.folds]
+    reading = live.measure(FoldRecorder(plain.folds), crops)
+    for h in hooks:
+        h.remove()
+    got = reading.result
+    assert (got.hr, got.confidence, got.reason, got.windows, got.fold_hr, got.warnings) == \
+        (expected.hr, expected.confidence, expected.reason, expected.windows, expected.fold_hr, expected.warnings)
+    assert len(got.parts) == len(expected.parts) == parts
+    assert all(np.array_equal(a, b) for p, q in zip(got.parts, expected.parts) for a, b in zip(p, q))
+    chunks = sum(-(-len(t) // 180) for t, _ in got.parts)
+    assert calls["n"] == chunks * len(plain.folds), "the models ran more than once"
+
+    assert [f.number for f in reading.folds] == [f.number for f in plain.folds]
+    for fold, model in zip(reading.folds, plain.folds):
+        alone, windows = HeartRatePredictor([model]), []
+        for t, _ in expected.parts:
+            a = int(np.searchsorted(video.times, t[0]))
+            out = alone.model_output(video.inputs[a:a + len(t)])[0]
+            windows += window_hrs(out / out.std(), t)
+        clear = [w for w in windows if w.trusted]
+        used = clear if 2 * len(clear) >= len(windows) else windows
+        assert (fold.clear, fold.windows) == (len(clear), len(windows))
+        assert abs(fold.hr - np.median([w.hr for w in used])) < 1e-6
+        assert abs(fold.quality_db - np.median([w.quality_db for w in windows])) < 0.01
+        assert len(fold.wave) > 100
+    print(f"      main {got.hr} ({got.confidence}), folds " + ", ".join(
+        f"{f.hr:.1f} {f.quality_db:.1f} dB {f.clear}/{f.windows}" for f in reading.folds))
+
+
+def test_folds_keep_the_main_hr_and_match_their_own_output():
+    check_folds(even_times(30), parts=1)
+
+
+def test_folds_with_a_pause_in_the_data():
+    check_folds(np.r_[even_times(13), even_times(15, start=14)], parts=2)
+
+
+def test_folds_weak_rule_and_no_data():
+    make = lambda clear: live.FoldReading(0, 70.0, 0.0, clear, 10, np.zeros(0))  # noqa: E731
+    assert make(4).weak and not make(5).weak
+    assert live.fold_readings([], [], [0, 1, 2, 3, 4]) == []
+
+
+def test_folds_are_shown_and_cleared_with_the_main_hr():
+    folds = [live.FoldReading(i, 70.0 + i, 1.0, 5, 10, np.zeros(0)) for i in range(5)]
+    engine = run_engine(FakeSource(even_times(25), hold=True))
+    assert wait_for(lambda: engine.view().hr == 72.0)
+    engine._reading.folds = folds
+    assert engine.view().folds == folds
+    engine._reading.result.hr = None                        # "can't measure": folds stay, for checking only
+    view = engine.view()
+    assert view.hr is None and view.folds == folds and view.headline == "Can't measure"
+    engine._reading.data_end -= live.MAX_AGE_S
+    assert engine.view().folds == []
+    engine._reading.data_end += live.MAX_AGE_S
+    assert engine.view().folds == folds
+    engine._start_again()                                   # what happens when the face is lost
+    assert engine.view().folds == []
+    engine.stop()
+
+
 # ------------------------------------------------------------------ --measure
 def test_measure_60_uses_all_60_seconds():
     """The face is lost at 40 s, so the 60 s start again. The slow calculation must not cost any data."""
@@ -493,6 +582,558 @@ def test_buffer_length():
         engine.stop()
         kept = engine._crops[-1].time - engine._crops[0].time
         assert low <= kept < high, kept
+
+
+# ------------------------------------------------------------------ one continuous measurement
+FULL = [(live.FoldReading(i, 175.0 + i, -1.5, 9, 25, np.sin(np.linspace(0, 60, 240)))) for i in range(5)]
+
+
+class FakeModels(HeartRatePredictor):
+    """Five simulated folds. Everything after the models (scaling, windows, HR rules) is the real code."""
+
+    def __init__(self, bpm=(72,) * 5, noise=(0.3,) * 5):
+        model = torch.nn.Identity()
+        model.frame_depth = 10
+        self.folds = [SimpleNamespace(name=f"fake{k}", number=k, model=model) for k in range(5)]
+        self.bpm, self.noise, self.calls = bpm, noise, 0
+
+    def predict_faces(self, video):
+        self.calls += 1
+        return super().predict_faces(video)
+
+    def model_output(self, inputs):
+        t, rng = np.arange(len(inputs)) / FPS, np.random.default_rng(0)
+        return np.stack([np.cos(2 * np.pi * b / 60 * t) + n * rng.standard_normal(len(t))
+                         for b, n in zip(self.bpm, self.noise)])
+
+
+class FakeFolds(FoldRecorder, FakeModels):
+    """The same, and it remembers every fold, as the real programs do."""
+
+
+def run_measurement(source, seconds=60.0, detect=lambda rgb: FACE, predictors=None, **options) -> live.MeasureEngine:
+    engine = live.MeasureEngine(source, predictors or {"NORMAL": FakeFolds()}, seconds, detect=detect, **options)
+    engine.start()
+    return engine
+
+
+def finished(engine: live.MeasureEngine, timeout_s: float = 120.0) -> list[live.Reading]:
+    assert engine.done.wait(timeout_s), engine.view()
+    view = engine.view()
+    assert not view.error and view.measurement.phase == "done", view.error
+    return view.measurement.finals
+
+
+def missing(first_s: float, last_s: float):
+    """A detector that finds no face between two times."""
+    seen = {"i": -1}
+
+    def detect(rgb):
+        seen["i"] += 1
+        return NO_FACE if first_s <= seen["i"] / FPS < last_s else FACE
+    return detect
+
+
+def small_pictures(bpm: float, noise: float):
+    """640x480 pictures, enlarged from 64x48, with a simulated pulse. Noise is new in every frame."""
+    still = cv2.GaussianBlur(np.random.default_rng(0).integers(60, 220, (48, 64, 3), dtype=np.uint8), (9, 9), 3)
+
+    def picture(i: int) -> np.ndarray:
+        beat = np.sin(2 * np.pi * bpm / 60 * i / FPS) * np.array([0.006, 0.012, 0.005]) if bpm else 0.0
+        small = still * (1 + beat) + np.random.default_rng(i).normal(0, noise, still.shape)
+        return cv2.resize(np.clip(np.rint(small), 0, 255).astype(np.uint8), (640, 480), interpolation=cv2.INTER_NEAREST)
+    return picture
+
+
+def test_measurement_one_recording_then_all_folds_for_both_methods():
+    """The real models on 60 s of simulated pictures, as with --compare."""
+    folds = predictor().folds
+    assert [f.number for f in folds] == [0, 1, 2, 3, 4]
+    source, videos, calls, readings = FakeSource(even_times(65), small_pictures(75, 4.0)), [], [], []
+
+    def spy(kind, name):
+        class Spy(kind):
+            def predict_faces(self, video):
+                videos.append((name, video))
+                return super().predict_faces(video)
+        return Spy(folds)
+    predictors = {name: spy(kind, name) for name, kind in live.METHODS.items()}
+    engine = live.MeasureEngine(source, predictors, 60.0, detect=lambda rgb: FACE, on_reading=readings.append)
+    hooks = [f.model.register_forward_pre_hook(
+        lambda _, x, k=f.number: calls.append((len(videos), k, len(x[0]), engine._ended.is_set()))) for f in folds]
+    engine.start()
+    recording = 0
+    while not engine._ended.is_set() and not engine.done.is_set():
+        view = engine.view()
+        if view.measurement.phase == "recording":
+            recording += 1
+            assert view.hr is None and not view.folds and not view.measurement.finals
+        time.sleep(0.02)
+    finals = finished(engine, 300)
+    engine.stop()
+    for h in hooks:
+        h.remove()
+    # one recording, one calculation per method, nothing while recording
+    assert recording > 10 and [name for name, _ in videos] == ["NORMAL", "SHIFT 5"]
+    assert videos[0][1] is videos[1][1], "the methods must get the same prepared recording"
+    assert len(readings) == len(finals) == 2 and [r.method for r in finals] == ["NORMAL", "SHIFT 5"]
+    assert all(ended for *_, ended in calls), "a model ran while recording"
+    assert source.closed and 1801 <= source.i <= 1810 and max(n for _, _, n, _ in calls) == 180
+    video = videos[0][1]
+    assert len(video.times) == 1801 and video.times[0] == 0.0 and abs(video.times[-1] - 60.0) < 0.01
+    # all five folds: 1800 frames in chunks of 180, and shift 5 a second time from frame 5 to n - 5
+    for method, frames in ((1, [180] * 10), (2, [180] * 10 + [180] * 9 + [170])):
+        for k in range(5):
+            assert [n for m, fold, n, _ in calls if (m, fold) == (method, k)] == frames, (method, k)
+    # each result is that of the method alone, and NORMAL is the existing predict_faces()
+    threads = torch.get_num_threads()
+    torch.set_num_threads(live.TORCH_THREADS)
+    try:
+        for final, kind in zip(finals, (HeartRatePredictor, Shift5Predictor)):
+            alone, got = kind(folds).predict_faces(video), final.result
+            assert (got.hr, got.confidence, got.reason, got.windows, got.fold_hr) == \
+                (alone.hr, alone.confidence, alone.reason, alone.windows, alone.fold_hr)
+            assert all(np.array_equal(a, b) for p, q in zip(got.parts, alone.parts) for a, b in zip(p, q))
+    finally:
+        torch.set_num_threads(threads)
+    for final, p in zip(finals, predictors.values()):
+        # every fold is scaled first, then the waves are averaged
+        out = p.outputs[0]
+        assert out.shape == (5, 1800)
+        assert np.allclose(final.result.parts[0][1], np.mean([o / o.std() for o in out], axis=0), atol=1e-5)
+        text = gui.final_text(final)
+        # the final HR: each fold's HR from its own wave, then the median of the folds that agree
+        own = [window_hrs(o / o.std(), final.result.parts[0][0]) for o in out]
+        clear = [[w.hr for w in ws if w.quality_db >= 0] for ws in own]
+        hrs = [float(np.median(c if 2 * len(c) >= len(ws) else [w.hr for w in ws])) for c, ws in zip(clear, own)]
+        assert [f.hr for f in final.folds] == hrs and max(hrs) - min(hrs) <= 6
+        assert final.from_folds.used == [0, 1, 2, 3, 4] and final.hr == np.median(hrs) and abs(final.hr - 75) < 2
+        assert final.from_folds.old_agree == 5 and final.usable_s == 60.0, text
+        print(f"      {final.method}: {text.hr} bpm, {text.confidence}, {text.agree}, {text.time}")
+        for f in text.folds:
+            print(f"        {f.name} {f.hr} {f.quality} {f.clear} {f.status}")
+    assert finals[0].result.windows != finals[1].result.windows
+
+
+def test_measurement_weak_signal_gives_no_hr():
+    folds = predictor().folds
+    engine = run_measurement(FakeSource(even_times(25), small_pictures(0, 40.0)), 20.0,
+                             predictors={name: kind(folds) for name, kind in live.METHODS.items()})
+    finals = finished(engine)
+    view = engine.view()
+    engine.stop()
+    shown = screen_text(view)
+    for r in finals:
+        print(f"      {r.method}: {r.reason}")
+        assert r.hr is None and r.reason
+    assert shown.count("Can't measure") == 2 and not any("CONFIDENCE" in t for t in shown)
+
+
+def test_measurement_too_few_frames():
+    source, models = FakeSource(even_times(25)), {"NORMAL": predictor()}
+    engine = run_measurement(source, 20.0, detect=missing(3, 99), predictors=models)
+    final = finished(engine)[0]
+    engine.stop()
+    print(f"      {final.reason}")
+    assert final.hr is None and "12 seconds" in final.reason and final.usable_s == 0.0
+
+
+def test_measurement_missing_face_is_not_joined_and_never_green():
+    model = FakeFolds()
+    engine = run_measurement(FakeSource(even_times(65)), detect=missing(20, 52), predictors={"NORMAL": model})
+    final = finished(engine)[0]
+    view = engine.view()
+    engine.stop()
+    print(f"      {final.reason}")
+    assert final.warnings == [], "the time without a face is not a slow camera"
+    assert model.calls == 1 and final.recorded_s == 60.0 and 19 <= final.usable_s < 21     # the last 8 s are too short
+    assert final.result.confidence == "good" and final.confidence == "low" and "of 60 s were usable" in final.reason
+    shown = screen_text(view)
+    assert "LOW CONFIDENCE" in shown and final.reason in " ".join(shown)
+    assert has_colour(view, gui.AMBER) and not has_colour(view, gui.GREEN)
+
+
+def test_measurement_short_gap_keeps_the_rest():
+    engine = run_measurement(FakeSource(even_times(65)), detect=missing(25, 28))
+    final = finished(engine)[0]
+    view = engine.view()
+    engine.stop()
+    assert 55 < final.usable_s < 58 and final.confidence == "good" and has_colour(view, gui.GREEN), final.usable_s
+
+
+def test_measurement_camera_pause_is_not_joined():
+    times = np.r_[even_times(25), even_times(40, start=30)]
+    engine = run_measurement(FakeSource(times), predictors={"NORMAL": predictor()})
+    final = finished(engine)[0]
+    engine.stop()
+    parts = [(t[0], t[-1]) for t, _ in final.result.parts]
+    assert len(parts) == 2 and parts[0][1] < 25 and parts[1][0] >= 30, parts
+    assert 54 < final.usable_s < 56 and all(np.all(np.diff(t) > 0) for t, _ in final.result.parts)
+
+
+def test_measurement_30_seconds_limit():
+    windows = [WindowHR(0.0, 12.0, 72.0, 3.0, True)]
+
+    def make(hr, usable):
+        result = Result(hr, "good" if hr else "none", "" if hr else "weak", [], windows)
+        return live.Reading(result, [], np.zeros(0), 30.0, 60.0, 0.0, 1.0, True, [], "NORMAL", 60.0, usable)
+    assert (make(72.0, 29.9).confidence, make(72.0, 29.9).reason) == ("low", "only 29 of 60 s were usable")
+    assert (make(72.0, 30.0).confidence, make(72.0, 30.0).reason) == ("good", "")
+    assert (make(None, 10.0).confidence, make(None, 10.0).reason) == ("none", "weak")
+
+
+def test_measurement_warning_turns_the_final_hr_amber():
+    seen = {"i": 0}
+
+    def detect(rgb):
+        seen["i"] += 1
+        return FACE + np.array([[int(60 * np.sin(seen["i"] / 10)), 0, 0, 0]])
+    engine = run_measurement(FakeSource(even_times(25)), 20.0, detect=detect)
+    final = finished(engine)[0]
+    view = engine.view()
+    engine.stop()
+    assert "movement" in final.warnings and has_colour(view, gui.AMBER) and not has_colour(view, gui.GREEN)
+
+
+def test_measurement_stopped_early_gives_no_hr():
+    for source, text in ((FakeSource(even_times(65), error_at=1200), "test camera error"),
+                         (FakeSource(even_times(40)), "of 60 s")):
+        model = FakeFolds()
+        engine = run_measurement(source, predictors={"NORMAL": model})
+        assert engine.done.wait(60)
+        view = engine.view()
+        assert not engine.stop() and source.closed
+        print(f"      {view.error}")
+        assert text in view.error and not view.measurement.finals and model.calls == 0
+        assert "NO FINAL HR" in screen_text(view)
+    engine = run_measurement(FakeSource(even_times(30), hold=True), predictors={"NORMAL": model})
+    assert wait_for(lambda: engine.view().measurement.elapsed > 29)
+    view = engine.view()
+    assert not engine.stop() and model.calls == 0 and not view.measurement.finals
+    assert engine.unfinished() == "Closed after 29 of 60 s. No final HR."
+
+
+def test_measurement_waits_for_a_face_and_keeps_the_result():
+    engine = run_measurement(FakeSource(even_times(30), hold=True), detect=lambda rgb: NO_FACE)
+    assert wait_for(lambda: engine._count == 900)
+    view = engine.view()
+    engine.stop()
+    assert view.measurement.phase == "waiting" and view.measurement.elapsed == 0.0
+    assert any("No face" in m for m in view.messages)
+    engine = run_measurement(FakeSource(even_times(75)), detect=missing(0, 10))
+    final = finished(engine)[0]
+    assert 9.5 <= engine._started <= 10.5 and final.usable_s == 60.0
+    final.data_end -= 1000                                  # live readings are removed after 20 s, this one stays
+    assert engine.view().measurement.finals == [final]
+    engine.stop()
+
+
+def test_measurement_agreement_is_the_one_of_the_existing_rule():
+    make = lambda hrs, clear: [WindowHR(0.0, 12.0, h, 1.0, c) for h, c in zip(hrs, clear)]  # noqa: E731
+    clear = (True, True, True, False)
+    main, folds = make((70, 71, 72, 140), clear), [make((h, h, h, 40), clear) for h in (70, 71, 78, 90, 120)]
+    hrs, agree = live.fold_agreement(main, folds)
+    result = overall_hr(main, [[w.hr for w in f] for f in folds])
+    assert hrs == [70, 71, 78, 90, 120] and agree == 2 and "2 of 5" in result[2], result
+
+
+# ------------------------------------------------------------------ final HR from the largest group of folds
+def readings(hrs, quality=(0.0,) * 5, clear=(25,) * 5) -> list[live.FoldReading]:
+    return [live.FoldReading(k, float(h), q, c, 25, np.zeros(0)) for k, (h, q, c) in enumerate(zip(hrs, quality, clear))]
+
+
+def choose(hrs, combined=None, combined_clear=25, combined_db=1.0, quality=(0.0,) * 5, clear=(25,) * 5) -> live.Reading:
+    """A measurement with these fold HRs. The averaged wave has the median HR unless `combined` is given."""
+    combined = float(np.median(hrs)) if combined is None else combined
+    windows = [WindowHR(0.0, 12.0, combined, combined_db, i < combined_clear) for i in range(25)]
+    result, folds = Result(*overall_hr(windows), [], windows), readings(hrs, quality, clear)
+    return live.Reading(result, [], np.zeros(0), 30.0, 60.0, 0.0, 1.0, True, folds, "NORMAL", 60.0, 60.0,
+                        live.final_from_folds(result, folds, 5))
+
+
+def final_view(*finals: live.Reading) -> live.View:
+    return live.View(measurement=live.Measurement("done", 60.0, 60.0, [r.method for r in finals], finals=list(finals)))
+
+
+def test_final_five_folds_agree():
+    r = choose((79.5, 82, 83, 82, 82))
+    assert (r.hr, r.from_folds.agree, r.from_folds.used) == (82.0, 5, [0, 1, 2, 3, 4])
+    assert (r.confidence, r.reasons) == ("good", [])
+    shown = screen_text(final_view(r))
+    assert "82" in shown and "5 of 5 folds agree" in shown and shown.count("USED") == 5 and "NOT USED" not in shown
+    text = gui.final_text(r)
+    assert (text.mean, text.median, text.spread) == ("81.7 bpm", "82.0 bpm", "1.3 bpm")
+
+
+def test_final_three_folds_agree():
+    r = choose((83.5, 85, 76.5, 81.5, 88))              # 83.5, 85, 88 has the same size but a larger spread
+    assert (r.hr, r.from_folds.agree, r.from_folds.used) == (83.5, 3, [0, 1, 3])
+    view = final_view(r)
+    shown, text = screen_text(view), gui.final_text(r)
+    assert "3 of 5 folds agree" in shown and shown.count("USED") == 3 and shown.count("NOT USED") == 2
+    assert shown.count("too far from the group") == 2
+    assert [f.used for f in text.folds] == [True, True, False, True, False]
+    assert (text.mean, text.median, text.spread) == ("83.3 bpm", "83.5 bpm", "1.8 bpm")
+
+
+def test_final_folds_do_not_agree():
+    for hrs, size in (((60, 61, 80, 95, 110), 2), ((40, 60, 80, 100, 120), 1), ((70, 70, 90, 90, 120), 2)):
+        r = choose(hrs)
+        assert (r.hr, r.confidence, r.reasons) == (None, "none", ["the folds do not agree"])
+        assert r.from_folds.agree == size and r.from_folds.used == []
+        assert r.result.hr is not None, "a good averaged wave must not replace the folds"
+        view = final_view(r)
+        shown = screen_text(view)
+        assert "Can't measure" in shown and f"{size} of 5 folds agree" in shown
+        assert shown.count("NOT USED") == 5 and "USED" not in shown and not has_colour(view, gui.GREEN)
+        assert gui.final_text(r).mean == "--"
+
+
+def test_final_no_clear_pulse():
+    r = choose((75,) * 5, combined_db=-3.1, combined_clear=0)
+    assert (r.hr, r.reasons, r.from_folds.agree, r.from_folds.used) == (None, ["no clear pulse"], 5, [])
+    shown = screen_text(final_view(r))
+    assert "Can't measure" in shown and shown.count("NOT USED") == 5 and shown.count("no clear pulse") == 6
+    r = choose((75,) * 5, combined_db=-3.0, combined_clear=0)                   # exactly at the limit still passes
+    assert (r.hr, r.confidence) == (75.0, "low")
+    assert choose((60, 61, 80, 95, 110), combined_db=-5.0).reasons == ["no clear pulse", "the folds do not agree"]
+
+
+def test_final_equal_groups():
+    group = lambda *a: [f.number for f in live.largest_group(readings(*a))]  # noqa: E731
+    assert sorted(group((70, 71, 90, 93, 120))) == [0, 1]                           # smaller spread
+    assert sorted(group((70, 73, 90, 91, 120))) == [2, 3]
+    assert sorted(group((70, 72, 90, 92, 120), (1, 1, 2, 2, 9))) == [2, 3]          # same spread: higher quality
+    assert sorted(group((70, 72, 90, 92, 120), (3, 2, 2, 2, 9))) == [0, 1]
+    assert sorted(group((70, 72, 90, 92, 120))) == [0, 1]                           # everything the same: lower HR
+    assert sorted(group((70, 73, 76, 79, 120), (0, 1, 1, 5, 9))) == [1, 2, 3]       # three folds, same spread
+    assert sorted(group((70, 73, 76, 79, 120), (5, 1, 1, 0, 9))) == [0, 1, 2]
+    assert sorted(group((70, 76, 73, 76.5, 120))) == [1, 2, 3]                      # smaller spread wins
+    assert len(group((70, 73, 76, 76, 76))) == 5 and len(group((70, 76.5, 76, 76, 76))) == 4      # 6 bpm is the limit
+
+
+def test_final_group_equals_a_search_through_every_set_of_folds():
+    rng = np.random.default_rng(0)
+    for _ in range(3000):
+        folds = readings(rng.integers(140, 180, 5) / 2, rng.integers(-3, 4, 5).astype(float))
+        best = None
+        for size in range(1, 6):
+            for g in itertools.combinations(folds, size):
+                hrs = [f.hr for f in g]
+                if max(hrs) - min(hrs) <= 6:
+                    key = (-size, max(hrs) - min(hrs), -np.mean([f.quality_db for f in g]), np.median(hrs))
+                    best = key if best is None or key < best else best
+        got = live.largest_group(folds)
+        hrs = [f.hr for f in got]
+        assert (-len(got), max(hrs) - min(hrs)) == best[:2], hrs
+        assert abs(-np.mean([f.quality_db for f in got]) - best[2]) < 1e-9, hrs
+
+
+def test_final_a_fold_with_few_clear_windows_still_counts():
+    r = choose((75, 76, 77, 110, 120), clear=(0, 1, 2, 25, 25), quality=(-9.0, -8.0, -7.0, 9.0, 9.0), combined=76.0)
+    assert r.hr == 76.0 and r.from_folds.used == [0, 1, 2]
+
+
+def test_final_confidence_rules():
+    same = (75,) * 5
+    assert choose(same, combined_clear=13).confidence == "good"
+    low = [choose(same, combined_clear=12), choose(same, combined=81.5), choose(same, combined=68.5), choose((49,) * 5)]
+    for r, part in zip(low, ("weak (only 12 of 25", "differs from the combined-wave HR", "differs from", "breathing")):
+        assert r.hr is not None and r.confidence == "low" and len(r.reasons) == 1 and part in r.reasons[0]
+    assert choose(same, combined=81.0).confidence == choose((50,) * 5).confidence == "good"     # exactly at the limits
+    short = choose(same)
+    short.usable_s = 29.9
+    assert short.confidence == "low" and short.reasons == ["only 29 of 60 s were usable"]
+    moved = choose(same)
+    for warning in live.WARNINGS:
+        moved.warnings = [warning]
+        assert moved.confidence == "low"
+        assert any(t.startswith("Seen in the recording") for t in screen_text(final_view(moved)))
+    for r in [*low, short, moved]:
+        view = final_view(r)
+        assert "LOW CONFIDENCE" in screen_text(view)
+        assert has_colour(view, gui.AMBER) and not has_colour(view, gui.GREEN)
+    view = final_view(choose(same))
+    assert "GOOD CONFIDENCE" in screen_text(view) and has_colour(view, gui.GREEN) and not has_colour(view, gui.AMBER)
+
+
+def test_final_no_face_and_still_picture_keep_their_reasons():
+    for reason in ("there is no unbroken part of at least 12 seconds", "the picture never changes"):
+        r = live.final_from_folds(Result(None, "none", reason), [], 0)
+        assert (r.hr, r.reasons, r.used, r.old_hr) == (None, [reason], [], None)
+
+
+def test_final_whole_measurement_with_a_wrong_fold():
+    model = FakeFolds(bpm=(72, 72, 73, 130, 72), noise=(0.3, 0.3, 0.3, 0.3, 12))
+    engine = run_measurement(FakeSource(even_times(65)), predictors={"NORMAL": model})
+    final, view = finished(engine)[0], engine.view()
+    engine.stop()
+    rows, shown = gui.final_text(final).folds, screen_text(view)
+    assert model.calls == 1 and [f.used for f in rows][:4] == [True, True, True, False], rows
+    assert final.hr == 72.0 and f"{final.from_folds.agree} of 5 folds agree" in shown
+
+
+def test_final_rules_are_the_same_for_both_methods_and_unused_in_live_mode():
+    class FakeShift5(live.Shift5Recorder, FakeModels):          # the same outputs, through the SHIFT 5 class
+        def model_output(self, inputs):
+            self.outputs.append(FakeModels.model_output(self, inputs))
+            return self.outputs[-1]
+    noisy = dict(bpm=(72, 72, 73, 130, 45), noise=(0.3, 0.3, 0.3, 12, 12))
+    crops = pulse_crops(even_times(30))
+    video, both = live.build_face_video(crops), []
+    for name, kind in (("NORMAL", FakeFolds), ("SHIFT 5", FakeShift5)):
+        predictor_ = kind(**noisy)
+        both.append(live.measure_final(predictor_, video, crops, name, 30.0))
+        assert predictor_.calls == 1, "the models ran again"
+    assert both[0].from_folds == both[1].from_folds and both[0].hr == 72.0
+    reading = live.measure(FakeFolds(**noisy), crops, final=True)
+    assert reading.from_folds is None and (reading.hr, reading.reason) == (reading.result.hr, reading.result.reason)
+    reading.warnings = ["movement"]
+    assert reading.confidence == reading.result.confidence, "live mode shows the predictor's own confidence"
+
+
+# ------------------------------------------------------------------ the window and the commands
+def drawn_text(view) -> list[tuple[str, tuple[int, int, int, int]]]:
+    """Every text on the screen with its box: left, top, right, bottom."""
+    texts, put = [], gui.put
+
+    def note(canvas, text, x, y, size, colour=gui.TEXT, thick=1):
+        (w, h), _ = cv2.getTextSize(text, gui.FONT, size, thick)
+        texts.append((text, (x, y - h, x + w, y)))
+        put(canvas, text, x, y, size, colour, thick)
+    gui.put = note
+    try:
+        gui.draw(view)
+    finally:
+        gui.put = put
+    return texts
+
+
+def screen_text(view) -> list[str]:
+    return [text for text, _ in drawn_text(view)]
+
+
+def has_colour(view, colour) -> bool:
+    return bool((gui.draw(view) == np.array(colour, np.uint8)).all(axis=2).any())
+
+
+def test_screens_have_no_overlapping_text():
+    windows, wave = [WindowHR(0.0, 12.0, 176.0, -1.5, i < 9) for i in range(49)], np.sin(np.linspace(0, 60, 240))
+    why = ("the pulse signal is weak (only 9 of 49 windows are clear), "
+           "and the models disagree (only 2 of 5 are near the same HR)")
+
+    def final(hr, method, usable=60.0, warnings=()):
+        result = Result(hr, "good" if hr else "none", "" if hr and usable > 30 else why, [], windows)
+        # the longest texts: every reason at once, and three-digit HRs
+        weak = "the pulse signal is weak (only 9 of 25 windows are clear)"
+        low = [weak, "differs from the combined-wave HR (142 bpm)",
+               "below 50 bpm this may be breathing or movement, check with an oximeter"]
+        none = ["the folds do not agree", "no clear pulse"]             # the longer one first: it is in every row
+        made = live.FinalHR(hr, "none", none, [], 2, 176.0, 2) if hr is None else \
+            live.FinalHR(hr, "low", low, [0, 1, 2], 3, 142.0, 4) if usable < 30 else \
+            live.FinalHR(hr, "good", [], [0, 1, 2], 3, 176.0, 5)
+        values = zip(FULL, (25, 20, 13, 9, 0), (12.3, 8, 2, -1, -12.3))
+        folds = [replace(f, clear=c, quality_db=q) for f, c, q in values]
+        return live.Reading(result, list(warnings), wave, 30.0, 60.0, 0.0, 123.4, True, folds, method, 60.0, usable,
+                            made)
+    every = list(live.WARNINGS)
+    results = [final(176.0, "SHIFT 5"), final(176.0, "SHIFT 5", 22.0, every), final(None, "NORMAL", 0.0, every)]
+    states = [("done", [r]) for r in results] + [("done", [a, b]) for a in results for b in results]
+    states += [("waiting", []), ("recording", []), ("processing", []), ("error", [])]
+    for phase, finals in states:
+        view = live.View(picture=grey_picture(0), box=np.array([180, 90, 260, 260]), fps=29.9)
+        view.measurement = live.Measurement(phase, 300.0, 137.0, list(live.METHODS), "SHIFT 5", 45.0, finals)
+        view.messages = ["No face: look at the camera"]
+        if phase == "recording":
+            view.messages = [text for _, text in live.WARNINGS.values()]
+        if phase == "error":
+            view.headline = "NO FINAL HR"
+            view.error = "This computer can't keep up with the camera. Close other programs, then start again."
+        texts, border = drawn_text(view), {1: gui.EXTRA_X, 2: 510}.get(len(finals))
+        for i, (text, (left, top, right, bottom)) in enumerate(texts):
+            assert left >= 0 and right <= 1020 and top >= 0 and bottom <= 650, (phase, text)
+            assert not border or bottom > 622 or not left < border < right, (phase, text)
+            for other, box in texts[i + 1:]:
+                assert right <= box[0] or box[2] <= left or bottom <= box[1] or box[3] <= top, (phase, text, other)
+
+
+def refused(arguments: list[str], part: str) -> None:
+    """The program must stop with a clear message before it opens anything."""
+    argv, sys.argv, out = sys.argv, ["live_webcam.py", *arguments], io.StringIO()
+    try:
+        with contextlib.redirect_stderr(out):
+            args = gui.parse_args()
+            gui.load_folds(args)
+    except SystemExit as e:
+        assert part in out.getvalue() + str(e.code), out.getvalue() + str(e.code)
+        return
+    finally:
+        sys.argv = argv
+    raise AssertionError(f"not refused: {arguments}")
+
+
+def test_command_wrong_options_are_refused():
+    refused(["--compare"], "--compare needs --measure 60")
+    refused(["--compare", "--measure", "30"], "--compare needs --measure 60")
+    refused(["--measure", "60", "--seconds", "20"], "--seconds is for the live HR")
+    with tempfile.TemporaryDirectory(dir=ROOT / "results") as empty:
+        refused(["--measure", "60", "--checkpoints", empty], "tscan_fold3.pth")
+
+
+def run_command(main, arguments: list[str]) -> tuple[int, str, str, list]:
+    """main() of a webcam script with simulated pictures. Returns exit code, printed text, window title, screen."""
+    seen = {}
+
+    def window(engine, title):
+        assert engine.done.wait(120)
+        seen["title"], seen["screen"] = title, screen_text(engine.view())
+    changes = dict(CameraSource=lambda number: FakeSource(even_times(65)), show_window=window,
+                   MeasureEngine=functools.partial(live.MeasureEngine, detect=lambda rgb: FACE),
+                   METHODS={name: lambda folds: FakeFolds() for name in live.METHODS})
+    kept, argv, out = {k: getattr(gui, k) for k in changes}, sys.argv, io.StringIO()
+    try:
+        for k, v in changes.items():
+            setattr(gui, k, v)
+        sys.argv = ["script", *arguments]
+        with contextlib.redirect_stdout(out):
+            code = main()
+    finally:
+        sys.argv = argv
+        for k, v in kept.items():
+            setattr(gui, k, v)
+    return code, out.getvalue(), seen["title"], seen["screen"]
+
+
+def test_command_measure_60():
+    code, text, title, screen = run_command(gui.main, ["--measure", "60"])
+    assert code == 0 and title.endswith("NORMAL") and "SHIFT 5" not in title
+    assert text.count("FINAL RESULT") == screen.count("FINAL RESULT") == 1
+    assert "FINAL RESULT, NORMAL: 72 bpm" in text and "72" in screen and "NORMAL" in screen
+
+
+def test_command_compare():
+    code, text, title, screen = run_command(gui.main, ["--measure", "60", "--compare"])
+    assert code == 0 and "NORMAL and SHIFT 5" in title and screen.count("72") == 2
+    assert text.count("FINAL RESULT") == 2 and "Same recording, same frames" in text
+    table = text.split("Same recording")[1]
+    assert table.count("5 of 5 folds agree") == 4      # the final HR and the old one
+    print("\n".join(table.splitlines()[1:]))
+
+
+def test_measurement_log():
+    with tempfile.TemporaryDirectory(dir=ROOT / "results") as folder:
+        log = gui.ReadingLog(Path(folder), True)
+        engine = run_measurement(FakeSource(even_times(25)), 20.0, on_reading=log)
+        with contextlib.redirect_stdout(io.StringIO()):
+            finished(engine)
+            engine.stop()
+        log.close()
+        rows = list(csv.DictReader(next(Path(folder).glob("*.csv")).open(encoding="utf-8")))
+    assert len(rows) == 1 and None not in rows[0] and None not in rows[0].values()
+    got = [rows[0][name] for name in ("method", "kind", "confidence", "usable_s")]
+    assert got == ["NORMAL", "final", "low", "20.0"], got
+    got = [rows[0][name] for name in ("hr_bpm", "folds_agree", "folds_used", "old_hr_bpm", "old_folds_agree")]
+    assert got == ["72.0", "5", "1 2 3 4 5", "72.0", "5"], got
 
 
 def main() -> int:
