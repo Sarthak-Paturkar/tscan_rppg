@@ -1,4 +1,4 @@
-"""Post-processing: the model's output -> heart rate in BPM, or an honest "can't measure".
+"""Post-processing: one predicted wave -> heart rate and quality of every 12 s window.
 
 The model gives one number per frame: how much the pulse wave CHANGES until the next frame.
 
@@ -6,14 +6,10 @@ The model gives one number per frame: how much the pulse wave CHANGES until the 
   2. windows      cut into overlapping 12 s windows, a new one every 2 s
   3. spectrum     how strong is each possible heart rate in this window?   (balance, see below)
   4. track        choose the HR line through all windows that is strong AND does not jump
-  5. quality      how clearly does the chosen HR stand out? Weak windows are not used
-  6. overall HR   median of the trusted windows, with a confidence: "good", "low" or none (can't measure)
+  5. quality      how clearly does the chosen HR stand out? 0 dB or more = clear
 
-"low" means: a number is shown for testing, but don't rely on it. It is used when
-  * most windows are weak, yet the same HR line is still visible (and the folds agree on it), or
-  * the result is below 50 bpm. Breathing after exercise can reach 40-50 per minute and looks the same in
-    a video, so such a value must be checked with an oximeter. It is not hidden or changed.
-A steady rhythm that is not the pulse, such as rocking the head at 80 per minute, can still fool this code.
+The final HR is made from these windows in final_hr.py. A steady rhythm that is not the pulse, such as rocking the
+head at 80 per minute, can still fool this code.
 
 Why "balance" (step 3): adding up changes makes slow rhythms look stronger. For equally big changes, a
 rhythm at 42 per minute gets about 8 times the power of one at 120 per minute (power ~ 1 / frequency^2). When
@@ -38,12 +34,11 @@ STEP_S = 2.0
 BALANCE = 1.5
 MAX_CHANGE = 5.0            # bpm per second the HR line may change
 JUMP_COST = 0.03            # price per bpm of change between two windows
-AGREE_BPM = 6.0             # folds agree when they are this close
+AGREE_BPM = 6.0             # folds agree when their HRs lie within this range
 PEAK_HZ = 0.12              # half width of a spectrum peak of a 12 s window
 MIN_QUALITY_DB = 0.0
-MIN_TRUSTED = 0.5           # confidence "good": at least half of the windows are clear
-WEAK_QUALITY_DB = -3.0      # confidence "low": the middle window reaches this and the folds agree ...
-WEAK_QUALITY_ONE_FOLD_DB = -2.0     # ... stricter with one fold, because nothing can be cross-checked
+MIN_TRUSTED = 0.5           # confidence "good": at least half of the combined wave's windows are clear
+WEAK_QUALITY_DB = -3.0      # below this (middle window of the combined wave) no HR is shown
 BREATHING_BPM = 50.0        # below this it may be breathing: never more than "low"
 GRID = np.arange(BAND[0] * 60, BAND[1] * 60 + 0.25, 0.5)        # candidate heart rates, bpm
 
@@ -117,30 +112,3 @@ def window_hrs(change: np.ndarray, times: np.ndarray) -> list[WindowHR]:
         out.append(WindowHR(float(times[p.start]), float(times[p.stop - 1]), float(GRID[k]), q,
                             bool(q >= MIN_QUALITY_DB)))
     return out
-
-
-def overall_hr(windows: list[WindowHR], fold_hrs: list[list[float]] | None = None):
-    """Step 6. fold_hrs: for each fold alone, its HR in the same windows (None or one entry = one fold).
-
-    Returns (HR or None, confidence "good" / "low" / "none", reason).
-    """
-    if not windows:
-        return None, "none", f"there is no unbroken part of at least {WINDOW_S:.0f} seconds with a visible face"
-    trusted = np.array([w.trusted for w in windows])
-    clear = trusted.mean() >= MIN_TRUSTED
-    use = trusted if clear else np.ones(len(windows), bool)
-    hr = float(np.median(np.array([w.hr for w in windows])[use]))
-    middle = float(np.median([w.quality_db for w in windows]))
-
-    folds = [float(np.median(np.asarray(h)[use])) for h in fold_hrs or []]
-    several = len(folds) > 1
-    agree = sum(abs(h - hr) <= AGREE_BPM for h in folds)
-    if several and agree <= len(folds) / 2:
-        return None, "none", f"the models disagree (only {agree} of {len(folds)} are near the same HR)"
-    if not clear:
-        weak_ok = middle >= WEAK_QUALITY_DB and agree >= len(folds) - 1 if several else middle >= WEAK_QUALITY_ONE_FOLD_DB
-        reason = f"the pulse signal is weak (only {trusted.sum()} of {len(windows)} windows are clear)"
-        return (hr, "low", reason) if weak_ok else (None, "none", reason)
-    if hr < BREATHING_BPM:
-        return hr, "low", f"below {BREATHING_BPM:.0f} bpm this may be breathing or movement, check with an oximeter"
-    return hr, "good", ""

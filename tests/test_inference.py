@@ -18,8 +18,9 @@ import numpy as np  # noqa: E402
 
 from rppg.eval import fft_hr, to_pulse  # noqa: E402
 from rppg.inference import preprocess as pre  # noqa: E402
-from rppg.inference.postprocess import overall_hr, window_hrs  # noqa: E402
-from rppg.inference.predictor import HeartRatePredictor, find_folds  # noqa: E402
+from rppg.inference.final_hr import final_hr, fold_reading  # noqa: E402
+from rppg.inference.postprocess import window_hrs  # noqa: E402
+from rppg.inference.predictor import HeartRatePredictor, load_folds  # noqa: E402
 
 FS = 30.0
 FOLDS = None
@@ -43,10 +44,14 @@ def pulse_change(bpm, seconds=40, noise=0.0, slow_bpm=0, slow=0.0, seed=0):
 def predictor():
     global FOLDS
     if FOLDS is None:
-        FOLDS, _ = find_folds(ROOT / "checkpoints")
-    if not FOLDS:
-        raise SkipTest("no trained checkpoint in checkpoints/")
+        FOLDS = load_folds(ROOT / "checkpoints")
     return HeartRatePredictor(FOLDS)
+
+
+def result(windows, seconds=40.0):
+    """(HR, confidence, reason) when all five folds and the combined wave show these windows."""
+    r = final_hr(windows, [fold_reading(k, windows) for k in range(5)] if windows else [], seconds, seconds)
+    return r.hr, r.confidence, "; ".join(r.reasons)
 
 
 def face_video(crops, fps=FS):
@@ -60,7 +65,7 @@ def face_video(crops, fps=FS):
 def test_known_heart_rates():
     for noise in (0.0, 1.0):
         for bpm in (45, 60, 90, 120, 150):
-            hr, conf, why = overall_hr(window_hrs(*pulse_change(bpm, noise=noise)))
+            hr, conf, why = result(window_hrs(*pulse_change(bpm, noise=noise)))
             assert hr is not None and abs(hr - bpm) <= 2, (bpm, noise, hr, why)
             assert conf == ("low" if bpm < 50 else "good"), (bpm, noise, conf)
 
@@ -69,7 +74,7 @@ def test_high_hr_is_not_read_as_breathing():
     """The 40-45 bpm problem: a 120 bpm pulse with a weaker 42 per minute rhythm on top."""
     change, t = pulse_change(120, slow_bpm=42, slow=0.6)
     old = fft_hr(to_pulse(change, FS, is_diff=True), FS)
-    new, _, _ = overall_hr(window_hrs(change, t))
+    new, _, _ = result(window_hrs(change, t))
     assert abs(old - 42) <= 3, f"the old method was expected to fail here but gave {old:.0f}"
     assert abs(new - 120) <= 2, new
 
@@ -77,7 +82,7 @@ def test_high_hr_is_not_read_as_breathing():
 def test_noise_is_never_good():
     for seed in range(20):
         rng = np.random.default_rng(seed)
-        hr, conf, _ = overall_hr(window_hrs(rng.standard_normal(1200), np.arange(1200) / FS))
+        hr, conf, _ = result(window_hrs(rng.standard_normal(1200), np.arange(1200) / FS))
         assert conf != "good", (seed, hr)
 
 
@@ -92,7 +97,7 @@ def test_changing_heart_rate_is_followed():
 
 def test_too_short():
     change, t = pulse_change(80, seconds=8)
-    hr, conf, why = overall_hr(window_hrs(change, t))
+    hr, conf, why = result(window_hrs(change, t))
     assert hr is None and conf == "none" and "12 seconds" in why
 
 
@@ -147,7 +152,7 @@ def test_video_without_a_face():
         for i in range(40):
             w.write(np.full((240, 320, 3), 100 + i % 3, np.uint8))
         w.release()
-        r = HeartRatePredictor.predict(predictor(), p)
+        r = predictor().predict(p)
         assert r.hr is None and "No face" in r.reason, r.reason
 
 
@@ -176,6 +181,17 @@ def test_still_picture():
     noisy = np.clip(still + rng.normal(0, 1.5, still.shape), 0, 255).round().astype(np.uint8)    # photo + camera noise
     r = predictor().predict_faces(face_video(noisy))
     assert r.confidence != "good", (r.hr, r.reason)
+
+
+def test_low_frame_rate_uses_both_passes():
+    """12 fps: a 12 s window has fewer than 180 frames. The old code ran one normal pass here."""
+    p, seen = predictor(), []
+    crops = np.random.default_rng(0).integers(0, 256, (160, 36, 36, 3), dtype=np.uint8)
+    hooks = [f.model.register_forward_pre_hook(lambda _, a: seen.append(len(a[0]))) for f in p.folds]
+    r = p.predict_faces(face_video(crops, fps=12.0))
+    for h in hooks:
+        h.remove()
+    assert seen == [160, 150] * 5 and r.windows and any("12.0 fps" in w for w in r.warnings)
 
 
 if __name__ == "__main__":

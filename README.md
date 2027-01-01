@@ -1,4 +1,124 @@
-# rppg_tscan: TS-CAN, then TS-CAN+, on UBFC-rPPG
+# rppg_tscan: heart rate from face video with TS-CAN and shift 5
+
+Measures the heart rate (HR) from a webcam or a recorded face video, with five trained TS-CAN folds.
+Research software, not a medical device. The training and evaluation code is described further below.
+
+## Commands
+
+In PowerShell, in this folder:
+
+```powershell
+# webcam: one 60-second measurement
+.\.venv\Scripts\python.exe scripts\live_webcam_shift5.py
+.\.venv\Scripts\python.exe scripts\live_webcam_shift5.py --camera 1 --log
+
+# recorded video
+.\.venv\Scripts\python.exe scripts\predict_video_shift5.py path\to\video.mp4 --oximeter 76
+
+# summary of all saved results
+.\.venv\Scripts\python.exe scripts\summarize_results.py
+```
+
+| Option | What it does |
+| --- | --- |
+| `--measure 60` | webcam: may be left out, a measurement always takes 60 s |
+| `--camera 1` | webcam: uses another camera |
+| `--log` | webcam: saves every result, also without an oximeter value. Only numbers, never pictures |
+| `--oximeter 76` | both: saves your oximeter average and shows the difference. It never changes the result |
+
+`--help` shows all options. Close the webcam window with Q or Esc.
+
+All five files `checkpoints/tscan_fold0.pth` to `tscan_fold4.pth` are needed. They are not in Git.
+Packages: `requirements.txt`, and `requirements_live.txt` for OpenCV.
+
+## Shift 5
+
+TS-CAN shares information only inside groups of 10 frames. So every fold looks at the frames twice:
+
+1. frames 0 to n
+2. frames 5 to n-5, which moves the groups by 5 frames
+
+Both passes are averaged. The first and last 5 frames use pass 1 only. Both passes always run, also on short parts.
+It is not known whether shift 5 is more accurate than a single pass. It takes about twice as long.
+
+## Final HR
+
+Webcam and video use the same rule (`src/rppg/inference/final_hr.py`):
+
+1. Every fold gives one HR: the median of its clear 12 s windows, or of all windows if fewer than half are clear.
+2. The largest group of folds within 6 bpm of each other is chosen. With equal sizes: the smallest spread, then the better signal quality, then the lower HR.
+3. The final HR is the median of this group.
+
+| Result | When |
+| --- | --- |
+| Can't measure (`none`) | fewer than 3 folds agree, there is no usable 12 s part, no face is found, or the picture never changes |
+| Can't measure: pulse signal too weak (`rejected`) | the combined wave is below -3 dB, also if 3 or more folds agree |
+| Amber: low confidence (`low`) | fewer than half of the combined wave's windows are clear, less than 30 s was usable, or the HR is below 50 bpm. Webcam only: also with a movement, edge, light or fps warning |
+| Green: good confidence (`good`) | none of the above |
+
+A rejected HR is not shown anywhere: not on the screen, in the terminal, in the plot or as the result in `summary.json`.
+
+The combined wave is the average of all five folds. It is only used to check the signal. Its own HR is never used or shown.
+
+Agreement alone does not prove a pulse: folds can also agree on noise or movement.
+A photo of a person can give a wrong HR if its noise happens to be above -3 dB. Check amber results with an oximeter.
+
+For a good measurement: bright, even light from the front, sit still, do not talk.
+
+## Saved results and comparison with an oximeter
+
+After you close the webcam window, the terminal asks `Oximeter average, or Enter to skip`. The result is already final
+then. With `--oximeter` it does not ask. A webcam result is saved if you use `--log` or give an oximeter value.
+
+| File | Content |
+| --- | --- |
+| `results/live_shift5/webcam_results.csv` | one row per webcam measurement |
+| `results/live_shift5/replay_results.csv` | the same for `--replay`; not part of the summary |
+| `results/predictions_shift5/VIDEO_NAME/result.csv` | one row per run of this video |
+
+Each row has the HR, status, quality in dB, oximeter value, every fold's HR and how many folds agree.
+For a rejected result `hr_bpm` is empty. The median of the agreeing folds is in `rejected_hr_bpm`, for testing only.
+Old rows are never changed. If a file has other columns or is open in Excel, a new one is started (`webcam_results_2.csv`).
+
+`summarize_results.py` shows webcam and videos separately, each with the number of results and the MAE (average difference
+to the oximeter) for (a) good only, (b) good + low, and (c) rejected only, for testing and never part of the main MAE. It also
+counts runs without an HR and without an oximeter value. Only rows with both values enter an MAE. If a video was run more
+than once, only its newest run counts.
+
+## Tests
+
+They use simulated frames, no webcam and no saved videos:
+
+```powershell
+.\.venv\Scripts\python.exe tests\test_live.py
+.\.venv\Scripts\python.exe tests\test_frame_modes.py
+.\.venv\Scripts\python.exe tests\test_inference.py
+```
+
+Expected: 48/48, 7/7 and 13/13 passed. They need several minutes.
+
+## Programs for the heart rate
+
+```
+scripts/live_webcam_shift5.py     webcam measurement
+scripts/predict_video_shift5.py   recorded video
+scripts/summarize_results.py      summary of the saved results
+src/rppg/inference/
+  preprocess.py   face, 36x36 crops, model input
+  frame_modes.py  shift 5
+  postprocess.py  12 s windows and signal quality
+  final_hr.py     the final HR rule
+  predictor.py    loads the five folds and joins the steps
+  live.py         camera, face tracking, recording
+  window.py       webcam window and terminal text
+  records.py      CSV rows and the oximeter question
+  video.py        output files for a recorded video
+```
+
+`README_LIVE.md` and `README_PIPELINE.md` describe the older programs. Where they differ, this file is right.
+The older programs are in Git under the tag `before-shift5-cleanup`.
+
+# Training and evaluation on UBFC-rPPG
 
 Heart-rate (HR) estimation from face video with TS-CAN (Liu et al., NeurIPS 2020), following the
 rPPG-Toolbox implementation, and later TS-CAN+ (Li et al., IEEE TCE 2025) built on the same code.

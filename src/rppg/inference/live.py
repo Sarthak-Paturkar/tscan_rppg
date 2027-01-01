@@ -1,14 +1,14 @@
-"""Live heart rate: camera, face tracking, buffer and HR logic. No window code (see scripts/live_webcam.py).
+"""One 60 s webcam measurement: camera, face tracking, recording and calculation. The window is in window.py.
 
 Three threads share one lock:
 
   camera  reads every frame and notes its time at once
   face    finds the face, waits 15 frames for the smoothing, keeps only the 36x36 crop
-  HR      takes the last 30 s of crops and runs the unchanged recorded-video code on them
+  HR      starts after the recording and runs the same code as for recorded videos, once
 
-Preprocessing, models and post-processing are imported from the recorded-video pipeline. What is new here is
-only what a live program needs: following the face without knowing the future, repairing arrival times, and
-deciding when a reading may be shown. Pictures stay in memory and are never written to disk.
+Preprocessing, models and the final HR rule are those of recorded videos. What is new here is only what a camera
+needs: following the face without knowing the future, repairing arrival times, and warnings about the recording.
+Pictures stay in memory and are never written to disk.
 """
 from __future__ import annotations
 
@@ -27,9 +27,7 @@ from scipy import ndimage
 
 from rppg.eval.postprocess import to_pulse
 
-from .frame_modes import Shift5Predictor
-from .postprocess import AGREE_BPM, BREATHING_BPM, MIN_TRUSTED, WEAK_QUALITY_DB, WindowHR, window_hrs
-from .postprocess import WINDOW_S as PART_S     # a shorter unbroken part can't give an HR
+from .final_hr import whole
 from .predictor import HeartRatePredictor, Result
 from .preprocess import (BOX_SCALE, GAP_S, MAX_JUMP, MAX_MISSED, SIZE_RATIO, SMOOTH_FRAMES, TRAIN_FPS, FaceVideo,
                          crop_one, detect_faces, load_detector, match_frame_rate, measured_fps, split_at_gaps,
@@ -49,18 +47,10 @@ MAX_SKIPS = 3                   # frames in a row without detection
 BOX_HISTORY = 300               # frames of box positions kept for the interpolation
 MAX_QUEUE_BYTES = 600_000_000   # stop with an error above this. Frames are never dropped silently
 
-# heart rate
-BUFFER_S = 60.0                 # crops kept
-FINAL_MARGIN_S = 5.0            # kept on top of the --measure time
-WINDOW_S = 30.0                 # crops used for one live HR, unless the engine is given another length
-MIN_UNBROKEN_S = 20.0           # no HR before this much unbroken face data
-FAST_UPDATE_S = 2.0             # used if a calculation takes no longer than this ...
-SLOW_UPDATE_S = 4.0             # ... otherwise this. Missed updates are skipped
-MAX_AGE_S = 20.0                # an older reading is removed from the screen
+# measurement
+MEASURE_S = 60.0                # length of the recording
 WAVE_S = 8.0                    # pulse wave shown
-MIN_GROUP = 3                   # a measurement needs this many folds that agree
-MIN_USABLE_S = 30.0             # a measurement with less usable video is never shown as "good"
-TORCH_THREADS = 2               # leaves processor time for the camera and face threads
+TORCH_THREADS = 2
 
 # recording conditions. A warning never changes the HR, but it stops it from being shown in green
 CONDITION_S = 2.0               # conditions are judged in pieces of this length
@@ -79,7 +69,7 @@ WARNINGS = {                    # name: (headline, what to do), most important f
 
 
 class LiveError(RuntimeError):
-    """Live measuring can't go on. The message is meant for the user."""
+    """The measurement can't go on. The message is meant for the user."""
 
 
 class _Stopped(Exception):
@@ -110,118 +100,38 @@ class Crop:
 
 
 @dataclass
-class FoldReading:
-    """What one fold alone says. In live mode for checking only; a measurement uses the folds that agree."""
-    number: int                 # 0-4, shown as Fold 1-5
-    hr: float
-    quality_db: float           # median of its windows
-    clear: int
-    windows: int
-    wave: np.ndarray            # last seconds of its own pulse
-
-    @property
-    def weak(self) -> bool:
-        return self.clear < MIN_TRUSTED * self.windows
-
-
-@dataclass
-class FinalHR:
-    """Final HR of a measurement, from the largest group of folds that agree. See final_from_folds()."""
-    hr: float | None
-    confidence: str             # "good", "low" or "none"
-    reasons: list[str]
-    used: list[int]             # numbers of the folds that made the HR; empty without an HR
-    agree: int                  # size of the largest group, also if it is too small
-    old_hr: float | None        # HR of the averaged wave, for comparison
-    old_agree: int              # of all folds, near old_hr
-
-
-@dataclass
 class Reading:
-    result: Result              # exactly what HeartRatePredictor returned
-    warnings: list[str]         # keys of WARNINGS seen in the frames that were used
-    wave: np.ndarray            # last seconds of the predicted pulse
+    """The result of a measurement, with what was seen while recording."""
+    result: Result
+    warnings: list[str]         # keys of WARNINGS seen in the recording
+    wave: np.ndarray            # last seconds of the combined pulse
     fps: float
-    seconds: float              # length of the data used
-    data_end: float             # perf_counter time of the newest frame used
     calc_s: float
-    final: bool = False
-    folds: list[FoldReading] = field(default_factory=list)
-    # only for a measurement (MeasureEngine)
-    method: str = ""            # key of METHODS
-    recorded_s: float = 0.0
-    usable_s: float = 0.0
-    from_folds: FinalHR | None = None       # replaces the HR of `result`
+    recorded_s: float
 
     @property
     def hr(self) -> float | None:
-        return self.from_folds.hr if self.from_folds else self.result.hr
-
-    @property
-    def limited(self) -> bool:
-        """Too little usable video to be shown as "good"."""
-        return bool(self.method) and self.usable_s < MIN_USABLE_S
+        return self.result.hr
 
     @property
     def confidence(self) -> str:
-        """Confidence to show. result.confidence stays as the predictor gave it."""
-        if self.hr is not None and (self.limited or self.from_folds and self.warnings):
-            return "low"
-        return self.from_folds.confidence if self.from_folds else self.result.confidence
-
-    @property
-    def reasons(self) -> list[str]:
-        own = self.from_folds.reasons if self.from_folds else [self.result.reason] if self.result.reason else []
-        if self.limited and self.hr is not None:
-            return [f"only {whole(self.usable_s)} of {whole(self.recorded_s)} s were usable", *own]
-        return own
-
-    @property
-    def reason(self) -> str:
-        return "; ".join(self.reasons)
-
-    @property
-    def clear(self) -> int:
-        return sum(w.trusted for w in self.result.windows)
-
-    @property
-    def quality_db(self) -> float | None:
-        windows = self.result.windows
-        return float(np.median([w.quality_db for w in windows])) if windows else None
-
-
-@dataclass
-class Measurement:
-    """State of one continuous measurement, for the window."""
-    phase: str                          # "waiting", "recording", "processing" or "done"
-    seconds: float                      # planned length
-    elapsed: float
-    methods: list[str]
-    now: str = ""                       # method being calculated
-    processing_s: float = 0.0
-    finals: list[Reading] = field(default_factory=list)
+        """The confidence of the final HR rule, but never "good" with a warning."""
+        return "low" if self.result.confidence == "good" and self.warnings else self.result.confidence
 
 
 @dataclass
 class View:
     """Everything the window has to draw."""
+    phase: str = "waiting"              # "waiting", "recording", "processing" or "done"
+    seconds: float = MEASURE_S          # planned length
+    elapsed: float = 0.0
     picture: np.ndarray | None = None
     box: np.ndarray | None = None       # x, y, side, side in picture pixels
-    hr: float | None = None
-    level: str = "none"                 # "good" (green), "low" (amber) or "none"
-    headline: str = ""
-    messages: list[str] = field(default_factory=list)
-    age: float | None = None            # seconds since the newest frame in the reading
     fps: float = 0.0
-    clear: int = 0
-    windows: int = 0
-    wave: np.ndarray | None = None
-    countdown: float | None = None      # seconds until enough data
-    final_countdown: float | None = None
-    is_final: bool = False
-    folds: list[FoldReading] = field(default_factory=list)      # belongs to the shown reading, else empty
+    messages: list[str] = field(default_factory=list)
+    processing_s: float = 0.0
+    final: Reading | None = None
     error: str = ""
-    measurement: Measurement | None = None
 
 
 @dataclass
@@ -233,7 +143,6 @@ class Stats:
     max_waiting: int = 0
     mean_waiting: float = 0.0
     skipped_share: float = 0.0          # frames cropped without their own face detection
-    calc_s: list[float] = field(default_factory=list)
 
 
 # ------------------------------------------------------------------ frame sources
@@ -337,17 +246,6 @@ def smooth_times(t: np.ndarray) -> np.ndarray:
         return t
     clock = np.arange(len(t)) * np.median(np.diff(t))
     return ndimage.median_filter(t - clock, size=SMOOTH_FRAMES, mode="nearest") + clock
-
-
-def unbroken_start(crops: list[Crop]) -> int:
-    """Index where the newest stretch without a pause or a long face loss begins."""
-    if not crops:
-        return 0
-    t = smooth_times(np.array([c.time for c in crops]))
-    broken = np.array([c.missed for c in crops]) > MAX_MISSED
-    broken[:-1] |= np.diff(t) > GAP_S
-    breaks = np.flatnonzero(broken)
-    return int(breaks[-1]) + 1 if len(breaks) else 0
 
 
 def last_seconds(crops: list[Crop], seconds: float) -> list[Crop]:
@@ -539,135 +437,6 @@ def build_face_video(crops: list[Crop]) -> FaceVideo:
                      float(np.mean(tested)) if tested else 0.0, float(t[-1] - t[0]), crops[-1].frame_size, changed)
 
 
-def whole(seconds: float) -> int:
-    """Full seconds, rounded down (59.99 from rounding of frame times counts as 60)."""
-    return int(seconds + 0.05)
-
-
-class FoldRecorder(HeartRatePredictor):
-    """HeartRatePredictor that also remembers what each fold said. The models run once, results are unchanged."""
-
-    def predict_faces(self, video: FaceVideo) -> Result:
-        self.outputs: list[np.ndarray] = []                 # (folds, n) for each entry of Result.parts
-        return super().predict_faces(video)
-
-    def model_output(self, inputs: np.ndarray) -> np.ndarray:
-        out = super().model_output(inputs)
-        self.outputs.append(out)
-        return out
-
-
-class Shift5Recorder(FoldRecorder, Shift5Predictor):
-    """FoldRecorder whose folds use the existing "shift5" frame mode. Everything after the model is the same."""
-
-
-METHODS = {"NORMAL": FoldRecorder, "SHIFT 5": Shift5Recorder}
-
-
-def fold_windows(outputs: list[np.ndarray], parts: list, k: int) -> list[WindowHR]:
-    """12 s windows of fold k alone, scaled as in predict_faces()."""
-    return [w for out, (t, _) in zip(outputs, parts) for w in window_hrs(out[k] / max(float(out[k].std()), 1e-9), t)]
-
-
-def fold_agreement(windows: list[WindowHR], per_fold: list[list[WindowHR]]) -> tuple[list[float], int]:
-    """The fold HRs that overall_hr() compares, and how many of them are near the combined HR."""
-    if not windows or not per_fold:
-        return [], 0
-    trusted = np.array([w.trusted for w in windows])
-    use = trusted if trusted.mean() >= MIN_TRUSTED else np.ones(len(windows), bool)
-    hr = float(np.median(np.array([w.hr for w in windows])[use]))
-    folds = [float(np.median(np.array([w.hr for w in ws])[use])) for ws in per_fold]
-    return folds, sum(abs(f - hr) <= AGREE_BPM for f in folds)
-
-
-def combined_hr(windows: list[WindowHR]) -> float | None:
-    """HR of the averaged wave as in overall_hr(), also when that refuses to show it."""
-    if not windows:
-        return None
-    clear = [w.hr for w in windows if w.trusted]
-    return float(np.median(clear if len(clear) >= MIN_TRUSTED * len(windows) else [w.hr for w in windows]))
-
-
-def largest_group(folds: list[FoldReading]) -> list[FoldReading]:
-    """The most folds whose HRs all lie within AGREE_BPM of each other (highest minus lowest).
-
-    Equal sizes: the smallest spread, then the higher average quality, then the lower HR.
-    """
-    by_hr = sorted(folds, key=lambda f: f.hr)
-    groups = [by_hr[a:b] for a in range(len(by_hr)) for b in range(a + 1, len(by_hr) + 1)
-              if by_hr[b - 1].hr - by_hr[a].hr <= AGREE_BPM]
-    return min(groups, default=[], key=lambda g: (-len(g), g[-1].hr - g[0].hr,
-                                                  -float(np.mean([f.quality_db for f in g])), g[0].hr))
-
-
-def final_from_folds(result: Result, folds: list[FoldReading], old_agree: int) -> FinalHR:
-    """The final HR of a measurement: the median of the largest group of folds that agree. No model runs here.
-
-    Every fold may take part, also one with few clear windows. The averaged wave is only a safety check: below
-    WEAK_QUALITY_DB there is no HR, and with fewer than half of its windows clear the confidence is low.
-    Folds can also agree on noise or on a movement, so agreement alone does not prove a pulse.
-    """
-    old_hr, windows = combined_hr(result.windows), result.windows
-    if not windows:                     # no face, or a picture that never changes: the reason is already known
-        return FinalHR(None, "none", [result.reason], [], 0, old_hr, old_agree)
-    group, failed = largest_group(folds), []
-    if float(np.median([w.quality_db for w in windows])) < WEAK_QUALITY_DB:
-        failed.append("no clear pulse")
-    if len(group) < MIN_GROUP:
-        failed.append("the folds do not agree")
-    if failed:
-        return FinalHR(None, "none", failed, [], len(group), old_hr, old_agree)
-
-    hr, clear, low = float(np.median([f.hr for f in group])), sum(w.trusted for w in windows), []
-    if clear < MIN_TRUSTED * len(windows):
-        low.append(f"the pulse signal is weak (only {clear} of {len(windows)} windows are clear)")
-    if abs(hr - old_hr) > AGREE_BPM:
-        low.append(f"differs from the combined-wave HR ({old_hr:.0f} bpm)")
-    if hr < BREATHING_BPM:
-        low.append(f"below {BREATHING_BPM:.0f} bpm this may be breathing or movement, check with an oximeter")
-    return FinalHR(hr, "low" if low else "good", low, sorted(f.number for f in group), len(group), old_hr, old_agree)
-
-
-def usable_seconds(video: FaceVideo) -> float:
-    """Length of all unbroken parts with a visible face that are long enough for an HR."""
-    label = np.where(video.usable, video.segment, -1)
-    edges = np.r_[0, np.flatnonzero(np.diff(label)) + 1, len(label)]
-    total = 0.0
-    for a, b in zip(edges[:-1], edges[1:]):
-        if label[a] < 0 or b - a < 2:
-            continue
-        seconds = float(video.times[b - 1] - video.times[a]) * (b - a) / (b - a - 1)
-        total += seconds if seconds >= PART_S else 0.0
-    return total
-
-
-def fold_readings(outputs: list[np.ndarray], parts: list, numbers: list[int]) -> list[FoldReading]:
-    """HR, quality and wave of every fold alone.
-
-    outputs: (folds, n) per unbroken part; parts: Result.parts, whose times belong to them. As in
-    overall_hr(), the HR is the median of the clear windows if at least half are clear, else of all windows.
-    """
-    found = []
-    for k, number in enumerate(numbers):
-        windows = fold_windows(outputs, parts, k)
-        if not windows:
-            continue
-        clear = [w for w in windows if w.trusted]
-        used = clear if len(clear) >= MIN_TRUSTED * len(windows) else windows
-        found.append(FoldReading(number, float(np.median([w.hr for w in used])),
-                                 float(np.median([w.quality_db for w in windows])), len(clear), len(windows),
-                                 pulse_wave(parts[-1][0], outputs[-1][k])))
-    return found
-
-
-def recorded_folds(predictor, result: Result) -> list[FoldReading]:
-    """fold_readings() of the prediction just made, or [] if the predictor does not record its folds."""
-    if not isinstance(predictor, FoldRecorder):
-        return []
-    numbers = [i if f.number is None else f.number for i, f in enumerate(predictor.folds)]
-    return fold_readings(predictor.outputs, result.parts, numbers)
-
-
 def pulse_wave(t: np.ndarray, change: np.ndarray) -> np.ndarray:
     """The last seconds of a predicted pulse, for display."""
     if len(t) <= 30:                                        # too short for the filter
@@ -676,42 +445,27 @@ def pulse_wave(t: np.ndarray, change: np.ndarray) -> np.ndarray:
     return wave[t >= t[-1] - WAVE_S]
 
 
-def measure(predictor, crops: list[Crop], final: bool = False) -> Reading:
-    """One HR reading from these crops."""
+def measure(predictor: HeartRatePredictor, crops: list[Crop], recorded_s: float) -> Reading:
+    """The final HR of a recording. The models run once."""
     start = time.perf_counter()
     video = build_face_video(crops)
-    result = predictor.predict_faces(video)
+    result = predictor.predict_faces(video, recorded_s)
     wave = pulse_wave(*result.parts[-1]) if result.parts else np.zeros(0)
-    folds = recorded_folds(predictor, result)
-    return Reading(result, find_warnings(crops), wave, video.fps, video.seconds, crops[-1].arrived,
-                   time.perf_counter() - start, final, folds)
-
-
-def measure_final(predictor, video: FaceVideo, crops: list[Crop], method: str, recorded_s: float) -> Reading:
-    """The one final HR of a measurement, for one method. `video` was prepared once for all methods."""
-    start = time.perf_counter()
-    result = predictor.predict_faces(video)
-    calc_s = time.perf_counter() - start
-    folds = recorded_folds(predictor, result)
-    per_fold = [fold_windows(predictor.outputs, result.parts, k) for k in range(len(folds))]
-    old_agree = fold_agreement(result.windows, per_fold)[1]
-    wave = pulse_wave(*result.parts[-1]) if result.parts else np.zeros(0)
-    return Reading(result, recording_warnings(crops), wave, video.fps, video.seconds, crops[-1].arrived, calc_s, True,
-                   folds, method, recorded_s, min(usable_seconds(video), recorded_s),
-                   final_from_folds(result, folds, old_agree))
+    return Reading(result, recording_warnings(crops), wave, video.fps, time.perf_counter() - start, recorded_s)
 
 
 # ------------------------------------------------------------------ engine
-class LiveEngine:
-    """Runs the three threads. The window calls view() as often as it likes."""
+class MeasureEngine:
+    """One continuous measurement: record first, then calculate the final HR. No model runs while recording.
 
-    def __init__(self, source, predictor, measure_s: float | None = None, torch_threads: int = TORCH_THREADS,
-                 detect: Callable[[np.ndarray], np.ndarray] | None = None,
-                 on_reading: Callable[[Reading], None] | None = None, window_s: float = WINDOW_S):
-        self._source, self._predictor, self._measure_s = source, predictor, measure_s
-        self._torch_threads, self._detect, self._on_reading = torch_threads, detect, on_reading
-        self._window_s = window_s
-        self._keep_s = max(BUFFER_S, measure_s + FINAL_MARGIN_S) if measure_s else BUFFER_S
+    The clock starts when a face is found and does not start again: seconds without a face are missing in the
+    result. The window calls view() as often as it likes.
+    """
+
+    def __init__(self, source, predictor: HeartRatePredictor, seconds: float = MEASURE_S, torch_threads: int = TORCH_THREADS,
+                 detect: Callable[[np.ndarray], np.ndarray] | None = None):
+        self._source, self._predictor, self._seconds = source, predictor, seconds
+        self._torch_threads, self._detect = torch_threads, detect
         self._lock = threading.Lock()
         self._frames: queue.Queue[Frame | None] = queue.Queue()
         self._stop, self._ended, self.done = threading.Event(), threading.Event(), threading.Event()
@@ -723,19 +477,17 @@ class LiveEngine:
         self._picture: np.ndarray | None = None
         self._box: np.ndarray | None = None
         self._crops: list[Crop] = []
-        self._run = 0                                       # goes up each time measuring starts again
-        self._unbroken = 0                                  # index in _crops
-        self._reading: Reading | None = None
-        self._final_crops: list[Crop] | None = None
+        self._started: float | None = None                  # time of the first recorded frame
+        self._newest = 0.0
+        self._processing_since = 0.0
         self._final: Reading | None = None
         self._recent: deque[tuple[float, float]] = deque()
         self._first_arrival = self._last_arrival = 0.0
         self._count = self._cropped = self._skipped = self._waiting_sum = self._waiting_max = 0
-        self._calc_s: list[float] = []
 
     # ---- start and stop
     def start(self) -> None:
-        for fold in getattr(self._predictor, "folds", []):      # lets a long calculation end early on closing
+        for fold in self._predictor.folds:      # lets a long calculation end early on closing
             self._hooks.append(fold.model.register_forward_pre_hook(self._stop_hook))
         for name, work in (("camera", self._camera_loop), ("face", self._face_loop), ("HR", self._hr_loop)):
             self._threads.append(threading.Thread(target=self._guard, args=(name, work), name=name, daemon=True))
@@ -768,7 +520,7 @@ class LiveEngine:
             message = str(e) if isinstance(e, LiveError) else f"The {name} thread failed: {type(e).__name__}: {e}"
             with self._lock:
                 self._error = self._error or message
-                self._reading = self._final = self._final_crops = None
+                self._final = None
             self._stop.set()
             self._camera_off.set()
             self.done.set()
@@ -834,154 +586,6 @@ class LiveEngine:
                 self._box = None if box is None else square_crop(box, rgb.shape[:2])
 
     def _is_complete(self, frame: Frame) -> bool:
-        """Live measuring has no planned end."""
-        return False
-
-    def _end_recording(self, complete: bool) -> None:
-        self._ended.set()
-
-    def _start_again(self) -> None:
-        with self._lock:
-            self._crops, self._unbroken, self._reading = [], 0, None
-            self._run += 1
-
-    def _keep(self, new: list[Crop]) -> None:
-        if not new:
-            return
-        with self._lock:
-            crops = self._crops + new
-        cut = 0
-        while crops[-1].time - crops[cut + 1 if cut + 1 < len(crops) else cut].time >= self._keep_s:
-            cut += 1
-        crops = crops[cut:]
-        start = unbroken_start(crops)
-        with self._lock:
-            self._crops, self._unbroken = crops, start
-            self._cropped += len(new)
-            self._skipped += sum(not c.tested for c in new)
-            if crops[-1].time - crops[start].time < MIN_UNBROKEN_S:
-                self._reading = None                        # also after a camera pause
-            if self._measure_s and self._final_crops is None and self._final is None \
-                    and crops[-1].time - crops[start].time >= self._measure_s:
-                self._final_crops = crops[start:]           # set aside at once, so nothing can be lost
-
-    # ---- HR thread
-    def _hr_loop(self) -> None:
-        torch.set_num_threads(self._torch_threads)          # must be set in the thread that calculates
-        due = time.perf_counter()
-        while not self._stop.is_set():
-            ended = self._ended.is_set()
-            with self._lock:
-                final_crops, final = self._final_crops, self._final
-            if final_crops is not None and final is None:
-                self._finish_measurement(final_crops)
-                continue
-            if final is None and (ended or time.perf_counter() >= due):
-                calc_s = self._update()
-                if calc_s is not None:
-                    due = next_update(due, time.perf_counter(), calc_s)
-                else:
-                    due = time.perf_counter()
-            if ended:
-                self.done.set()
-                return
-            self._stop.wait(0.05)
-
-    def _update(self) -> float | None:
-        """One live reading. Returns the calculation time, or None if there is not enough data yet."""
-        with self._lock:
-            crops, start, run = self._crops, self._unbroken, self._run
-        if not crops or crops[-1].time - crops[start].time < MIN_UNBROKEN_S:
-            return None
-        reading = measure(self._predictor, last_seconds(crops, self._window_s))
-        with self._lock:
-            self._calc_s.append(reading.calc_s)
-            still_valid = (run == self._run and not self._stop.is_set()
-                           and self._crops[-1].time - self._crops[self._unbroken].time >= MIN_UNBROKEN_S)
-            if still_valid:
-                self._reading = reading
-        if still_valid and self._on_reading:
-            self._on_reading(reading)
-        return reading.calc_s
-
-    def _finish_measurement(self, crops: list[Crop]) -> None:
-        reading = measure(self._predictor, crops, final=True)
-        with self._lock:
-            if self._stop.is_set():
-                return
-            self._final = reading
-        if self._on_reading:
-            self._on_reading(reading)
-
-    # ---- for the window
-    def view(self) -> View:
-        """What to show now."""
-        with self._lock:
-            error, picture, box, crops, start = self._error, self._picture, self._box, self._crops, self._unbroken
-            reading, final = self._reading, self._final
-            finishing = self._final_crops is not None and final is None
-            recent = list(self._recent)
-        view = View(picture=picture, box=box, fps=_rate([r[0] for r in recent]))
-        if error:
-            view.error, view.headline = error, "STOPPED"
-            return view
-        now_warnings = find_warnings(last_seconds(crops, CONDITION_S))
-        if len(recent) > 1 and recent[-1][0] - recent[0][0] >= CONDITION_S and view.fps < MIN_FPS:
-            now_warnings = [w for w in WARNINGS if w in now_warnings or w == "low_fps"]
-        if final is not None:
-            show_reading(view, final, [])
-            return view
-        unbroken = crops[-1].time - crops[start].time if crops else 0.0
-        if self._measure_s and not finishing:
-            view.final_countdown = max(0.0, self._measure_s - unbroken)
-        age = time.perf_counter() - reading.data_end if reading else None
-        if unbroken < MIN_UNBROKEN_S:
-            view.countdown = MIN_UNBROKEN_S - unbroken
-            view.headline = "Measuring, sit still" if crops or box is not None else "Looking for your face"
-        elif reading is None:
-            view.headline = "Calculating"
-        elif age > MAX_AGE_S:
-            view.headline = "The last reading is too old"
-        else:
-            view.age = age
-            show_reading(view, reading, now_warnings)
-        if finishing:
-            view.messages.insert(0, "Calculating final result")
-        if picture is not None and box is None:
-            too_dark = picture[::8, ::8].mean() < DARK
-            view.messages.insert(0, WARNINGS["dark"][1] if too_dark else "No face: look at the camera")
-        view.messages += [WARNINGS[w][1] for w in now_warnings if WARNINGS[w][1] not in view.messages]
-        return view
-
-    def stats(self) -> Stats:
-        with self._lock:
-            span = self._last_arrival - self._first_arrival
-            return Stats(self._count, self._cropped, (self._count - 1) / span if span > 0 else 0.0,
-                         self._waiting_max, self._waiting_sum / max(self._count, 1),
-                         self._skipped / max(self._cropped, 1), list(self._calc_s))
-
-
-class MeasureEngine(LiveEngine):
-    """One continuous measurement: record first, then calculate one final HR per method.
-
-    Camera, face tracking and error handling are those of LiveEngine. No model runs while recording. The clock
-    starts when a face is found and does not start again: seconds without a face are missing in the result.
-    """
-
-    def __init__(self, source, predictors: dict, seconds: float, torch_threads: int = TORCH_THREADS,
-                 detect: Callable[[np.ndarray], np.ndarray] | None = None,
-                 on_reading: Callable[[Reading], None] | None = None):
-        super().__init__(source, next(iter(predictors.values())), torch_threads=torch_threads, detect=detect,
-                         on_reading=on_reading)
-        self._predictors, self._seconds = predictors, seconds
-        # shared, only touched with the lock
-        self._started: float | None = None                  # time of the first recorded frame
-        self._newest = 0.0
-        self._now, self._processing_since = "", 0.0
-        self._finals: list[Reading] = []
-
-    # ---- recording (face thread)
-    def _is_complete(self, frame: Frame) -> bool:
         with self._lock:
             self._newest = frame.time
             return self._started is not None and frame.time - self._started > self._seconds + 1e-6
@@ -1018,47 +622,33 @@ class MeasureEngine(LiveEngine):
     def _elapsed(self) -> float:
         return 0.0 if self._started is None else min(max(self._newest - self._started, 0.0), self._seconds)
 
-    # ---- calculation (HR thread)
+    # ---- HR thread
     def _hr_loop(self) -> None:
-        torch.set_num_threads(self._torch_threads)
+        torch.set_num_threads(self._torch_threads)          # must be set in the thread that calculates
         while not self._ended.wait(0.05):
             if self._stop.is_set():
                 return
         with self._lock:
             crops, self._processing_since = self._crops, time.perf_counter()
-        video = build_face_video(crops)
-        for method, predictor in self._predictors.items():
-            with self._lock:
-                self._now = method
-            reading = measure_final(predictor, video, crops, method, self._seconds)
-            if self._stop.is_set():
-                return
-            with self._lock:
-                self._finals = self._finals + [reading]
-                self._calc_s.append(reading.calc_s)
-            if self._on_reading:
-                self._on_reading(reading)
+        final = measure(self._predictor, crops, self._seconds)
+        if self._stop.is_set():
+            return
+        with self._lock:
+            self._final = final
         self.done.set()
 
     # ---- for the window
     def view(self) -> View:
+        """What to show now."""
         with self._lock:
             picture, box, error, recent = self._picture, self._box, self._error, list(self._recent)
-            crops, elapsed, finals = self._crops[-BOX_HISTORY:], self._elapsed(), self._finals
-            started, now, since = self._started is not None, self._now, self._processing_since
-        view = View(picture=picture, box=box, fps=_rate([r[0] for r in recent]))
-        if len(finals) == len(self._predictors):
-            phase = "done"
-        elif self._ended.is_set():
-            phase = "processing"
-        else:
-            phase = "recording" if started else "waiting"
-        view.measurement = Measurement(phase, self._seconds, elapsed, list(self._predictors), now,
-                                       time.perf_counter() - since if since else 0.0, finals if phase == "done" else [])
-        if error:
-            view.error, view.headline = error, "NO FINAL HR"
-            view.measurement.finals = []
-        elif phase in ("waiting", "recording"):
+            crops, elapsed, final = self._crops[-BOX_HISTORY:], self._elapsed(), self._final
+            started, since = self._started is not None, self._processing_since
+        phase = "done" if final else "processing" if self._ended.is_set() else "recording" if started else "waiting"
+        view = View(phase, self._seconds, elapsed, picture, box, _rate([r[0] for r in recent]), final=final, error=error)
+        if since and not final:
+            view.processing_s = time.perf_counter() - since
+        if not error and phase in ("waiting", "recording"):
             view.messages = self._hints(view, last_seconds(crops, CONDITION_S), recent)
         return view
 
@@ -1074,43 +664,20 @@ class MeasureEngine(LiveEngine):
             hints.insert(0, WARNINGS["dark"][1] if too_dark else "No face: look at the camera")
         return list(dict.fromkeys(hints))
 
+    def stats(self) -> Stats:
+        with self._lock:
+            span = self._last_arrival - self._first_arrival
+            return Stats(self._count, self._cropped, (self._count - 1) / span if span > 0 else 0.0,
+                         self._waiting_max, self._waiting_sum / max(self._count, 1),
+                         self._skipped / max(self._cropped, 1))
+
     def unfinished(self) -> str:
-        """Why there is no final HR although no error happened, or ""."""
-        if len(self._finals) == len(self._predictors) or self._error:
+        """Why there is no final result although no error happened, or ""."""
+        if self._final or self._error:
             return ""
         if self._ended.is_set():
             return "Closed before the calculation was finished. No final HR."
         return f"Closed after {whole(self._elapsed())} of {self._seconds:.0f} s. No final HR."
-
-
-def next_update(due: float, now: float, calc_s: float) -> float:
-    """Next planned update that is still ahead. Missed ones are skipped."""
-    interval = FAST_UPDATE_S if calc_s <= FAST_UPDATE_S else SLOW_UPDATE_S
-    due += interval
-    while due <= now:
-        due += interval
-    return due
-
-
-def show_reading(view: View, reading: Reading, now_warnings: list[str]) -> None:
-    """Fill in the HR part. Green needs confidence "good" and no warning now or in the frames that were used."""
-    result = reading.result
-    view.is_final, view.wave, view.folds = reading.final, reading.wave, reading.folds
-    view.clear, view.windows = reading.clear, len(result.windows)
-    if reading.hr is None:
-        view.headline, view.messages = "Can't measure", [reading.reason]
-        return
-    warnings = [w for w in WARNINGS if w in now_warnings or w in reading.warnings]
-    view.hr = reading.hr
-    view.level = "good" if reading.confidence == "good" and not warnings else "low"
-    if warnings:
-        view.headline = WARNINGS[warnings[0]][0]
-        view.messages = [WARNINGS[w][1] if w in now_warnings else f"{WARNINGS[w][1]} (seen in the data used)"
-                         for w in warnings]
-    elif reading.confidence != "good":
-        view.headline = "LOW CONFIDENCE"
-    if reading.reason:
-        view.messages.append(reading.reason)
 
 
 def _rate(times: list[float]) -> float:

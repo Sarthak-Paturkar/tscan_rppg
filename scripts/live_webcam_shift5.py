@@ -1,78 +1,86 @@
-"""Heart rate as in live_webcam.py, with the "shift5" frame mode for the final result.
+"""Heart rate from the webcam: one continuous 60 s measurement with TS-CAN, five folds and shift 5.
 
-    python scripts/live_webcam_shift5.py --measure 60        one continuous 60 s measurement, one final HR
-    python scripts/live_webcam_shift5.py                     live readings, and a final result after 60 s
-    python scripts/live_webcam_shift5.py --camera 1 --log    another camera, readings saved in results/live_shift5/
+    python scripts/live_webcam_shift5.py                     built-in camera
+    python scripts/live_webcam_shift5.py --camera 1 --log    another camera, result always saved
 
-With --measure no model runs while recording. Without it, the live readings are the normal ones and only the
-final result uses "shift5", which is too slow for every live reading. "shift5" means: every fold looks at the
-frames twice, the second time with its groups of 10 frames moved by 5, and both passes are averaged. This
-doubles the calculation time. It is not known whether it makes the HR more accurate.
-
-All options and keys are those of live_webcam.py. No picture or video is ever saved.
+First 60 s are recorded, then the camera goes off and the models run once. The final HR is the median of the folds that
+agree (see README.md). After closing the window, the terminal asks for your oximeter average. It is only saved and compared.
+Saved in results/live_shift5/webcam_results.csv: with --log every result, else only results with an oximeter value. Close with Q, Esc or the window's X. No picture or video is ever saved.
 Research software, not a medical device.
 """
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
-import numpy as np
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 
-import live_webcam as live      # also makes src/ importable
-from rppg.inference.frame_modes import Shift5Predictor, find_five_folds
-from rppg.inference.live import Crop, FoldRecorder, LiveEngine
-from rppg.inference.predictor import HeartRatePredictor
+import cv2  # noqa: E402
 
-TITLE = "TS-CAN live heart rate - SHIFT 5 final result"
-LOG_FOLDER = "live_shift5"
-METHOD = "SHIFT 5"
-FINAL_AFTER_S = 60.0            # live mode, without --measure
+from rppg.inference import window  # noqa: E402
+from rppg.inference.live import MEASURE_S, CameraSource, MeasureEngine, ReplaySource  # noqa: E402
+from rppg.inference.predictor import HeartRatePredictor, load_folds  # noqa: E402
+from rppg.inference.records import REPLAY_FILE, WEBCAM_FILE, ask_oximeter, oximeter_value  # noqa: E402
 
-
-class SwitchPredictor(Shift5Predictor):
-    """Normal model output, or "shift5" while `shift5` is True."""
-    shift5 = False
-
-    def model_output(self, inputs: np.ndarray) -> np.ndarray:
-        if self.shift5:
-            return super().model_output(inputs)
-        return HeartRatePredictor.model_output(self, inputs)
+TITLE = f"TS-CAN {MEASURE_S:.0f}-second measurement - {window.METHOD}"
+LOG_FOLDER = ROOT / "results" / "live_shift5"
 
 
-class SwitchRecorder(FoldRecorder, SwitchPredictor):
-    """The same, and it remembers every fold's output for the fold panel."""
-
-
-class Shift5FinalEngine(LiveEngine):
-    """LiveEngine that uses "shift5" for the final result only. Both kinds of reading run in the HR thread."""
-
-    def _finish_measurement(self, crops: list[Crop]) -> None:
-        self._predictor.shift5 = True
-        try:
-            super()._finish_measurement(crops)
-        finally:
-            self._predictor.shift5 = False
-
-
-class Shift5Log(live.ReadingLog):
-    """The normal log in its own folder, so the two programs' files can't be mixed up."""
-
-    def __init__(self, folder: Path | None, measurement: bool = False):
-        super().__init__(None if folder is None else folder.with_name(LOG_FOLDER), measurement)
-
-
-def configure() -> None:
-    """Put the parts above into live_webcam, in memory only."""
-    live.__doc__, live.TITLE = __doc__, TITLE
-    live.find_folds, live.FoldRecorder = find_five_folds, SwitchRecorder
-    live.LiveEngine, live.ReadingLog = Shift5FinalEngine, Shift5Log
-    live.METHOD, live.FINAL_AFTER_S = METHOD, FINAL_AFTER_S
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--camera", type=int, default=0, help="0 is usually the built-in camera")
+    ap.add_argument("--measure", type=float, choices=[MEASURE_S], default=MEASURE_S, metavar=f"{MEASURE_S:.0f}",
+                    help=f"may be left out: a measurement always takes {MEASURE_S:.0f} s")
+    ap.add_argument("--replay", type=Path, help="a recorded video instead of the camera")
+    ap.add_argument("--no-window", action="store_true", help="with --replay: only print the result")
+    ap.add_argument("--log", action="store_true", help="always save the result in results/live_shift5/ (numbers only)")
+    ap.add_argument("--oximeter", type=oximeter_value, help="oximeter average, if you know it already. Never changes the result")
+    ap.add_argument("--checkpoints", type=Path, default=ROOT / "checkpoints")
+    args = ap.parse_args()
+    if args.no_window and not args.replay:
+        ap.error("--no-window needs --replay")
+    if args.replay and not args.replay.exists():
+        ap.error(f"file not found: {args.replay}")
+    return args
 
 
 def main() -> int:
-    configure()
-    return live.main()
+    args = parse_args()
+    folds = load_folds(args.checkpoints)
+    print(f"Models: {', '.join(f.name for f in folds)}, {window.METHOD}\n{window.NOTICE}")
+    source = ReplaySource(args.replay) if args.replay else CameraSource(args.camera)
+    engine = MeasureEngine(source, HeartRatePredictor(folds), args.measure)
+    engine.start()
+    try:
+        if args.no_window:
+            while not engine.done.wait(0.2):
+                pass
+        else:
+            window.show_window(engine, TITLE)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        view = engine.view()
+        still_running = engine.stop()
+        cv2.destroyAllWindows()
+    if view.final:
+        window.print_final(view.final)
+        # only now, when the result is final
+        oximeter = args.oximeter if args.oximeter is not None or args.replay else ask_oximeter()
+        if oximeter is not None and view.final.hr is not None:
+            print(f"Your oximeter: {oximeter:.1f} bpm, difference {view.final.hr - oximeter:+.1f} bpm")
+        if args.log or oximeter is not None:
+            print(f"Saved in: {window.save_log(LOG_FOLDER, view.final, oximeter, REPLAY_FILE if args.replay else WEBCAM_FILE)}")
+    window.print_camera(engine.stats())
+    if still_running:
+        print(f"These threads did not stop in time: {', '.join(still_running)}")
+    if view.error:
+        print(f"Stopped: {view.error} No final HR.")
+    elif not view.final:
+        print(engine.unfinished())
+    return 0 if view.final and not still_running else 1
 
 
 if __name__ == "__main__":
