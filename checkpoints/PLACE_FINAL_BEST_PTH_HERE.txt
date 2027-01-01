@@ -1,0 +1,1 @@
+Copy the final Original TS-CAN CV5 selected best.pth checkpoint here as tscan_best.pth. The smoke checkpoint from the source ZIP is intentionally not bundled.

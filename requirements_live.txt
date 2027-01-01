@@ -1,0 +1,3 @@
+# For scripts/live_webcam.py. torch, numpy and scipy are already in requirements.txt.
+# Not the headless version: it cannot open a window. Not OpenCV 5: it has no face detector (CascadeClassifier).
+opencv-python==4.10.0.84

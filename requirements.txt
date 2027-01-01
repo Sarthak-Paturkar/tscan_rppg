@@ -1,0 +1,11 @@
+# Versions on the college GPU server (conda env "rppg-tsm"), which is where training runs.
+# The laptop (CPU only) works with: torch 2.14.0+cpu, numpy 2.2.6, scipy 1.15.3, pandas 2.3.3.
+# Nothing here needs installing on the server: the env already has all of it.
+# Install torch from https://pytorch.org for your CUDA version, not from this file.
+torch>=2.1
+numpy>=1.24
+scipy>=1.10
+pandas>=2.0
+tqdm>=4.60
+matplotlib>=3.7          # curves and plots (later steps)
+# opencv-python-headless  # only for the later webcam demo; not used for training

@@ -1,0 +1,52 @@
+{
+  "protocol": "cv5",
+  "round": 4,
+  "train": [
+    "subject1",
+    "subject3",
+    "subject4",
+    "subject9",
+    "subject10",
+    "subject12",
+    "subject13",
+    "subject14",
+    "subject16",
+    "subject20",
+    "subject24",
+    "subject25",
+    "subject27",
+    "subject30",
+    "subject31",
+    "subject33",
+    "subject34",
+    "subject35",
+    "subject36",
+    "subject37",
+    "subject38",
+    "subject41",
+    "subject42",
+    "subject43",
+    "subject44",
+    "subject45",
+    "subject46",
+    "subject47",
+    "subject48"
+  ],
+  "val": [
+    "subject5",
+    "subject8",
+    "subject18",
+    "subject23",
+    "subject40"
+  ],
+  "test": [
+    "subject11",
+    "subject15",
+    "subject17",
+    "subject22",
+    "subject26",
+    "subject32",
+    "subject39",
+    "subject49"
+  ]
+}
